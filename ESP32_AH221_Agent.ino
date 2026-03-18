@@ -230,23 +230,37 @@ const char* qualityToStr(uint8_t q)
 //==============================================================================
 // ACK 응답 (COMM_SERIAL로 전송)
 //==============================================================================
-
 void sendAckResponse()
 {
+    // Agent WaitForResponse() 프로토콜:
+    // [STX] [CMD] [STATUS] [CHK=CMD^STATUS] [ETX]
+    uint8_t cmd = 0x01;    // RESP_CMD_ACK
+    uint8_t sts = 0x00;    // RESP_STATUS_OK
+    
     uint8_t response[5] = {
-        PROTO_STX,
-        0x01,       // Length Low
-        0x00,       // Length High
-        0x01,       // Data (ACK)
-        PROTO_ETX
+        PROTO_STX, cmd, sts, (uint8_t)(cmd ^ sts), PROTO_ETX
+    };
+    COMM_SERIAL.write(response, 5);
+    COMM_SERIAL.flush();
+    ackSentCount++;
+    DBG_PRINTF("[ACK] Sent (#%lu): 02 %02X %02X %02X 03\n", 
+               ackSentCount, cmd, sts, (uint8_t)(cmd ^ sts));
+}
+
+// 신규 추가
+void sendNakResponse(uint8_t reason)
+{
+    // reason: 0x01=CHK fail, 0x02=LEN fail, 0x03=Timeout
+    uint8_t cmd = 0x02;    // RESP_CMD_NAK
+    
+    uint8_t response[5] = 
+    {
+        PROTO_STX, cmd, reason, (uint8_t)(cmd ^ reason), PROTO_ETX
     };
     
     COMM_SERIAL.write(response, 5);
     COMM_SERIAL.flush();
-    
-    ackSentCount++;
-    
-    DBG_PRINTF("[ACK] Sent (#%lu): 02 01 00 01 03\n", ackSentCount);
+    DBG_PRINTF("[NAK] Sent: reason=0x%02X\n", reason);
 }
 
 //==============================================================================
@@ -275,6 +289,7 @@ void processPacket(uint8_t* data, int len)
         DBG_PRINTF("[PARSE] Checksum FAIL! recv=0x%02X calc=0x%02X\n", 
                    data[chkPos], calcChk);
         errorCount++;
+        sendNakResponse(0x01);  //추가        
         return;
     }
     
