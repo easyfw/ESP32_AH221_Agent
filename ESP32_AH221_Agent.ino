@@ -372,7 +372,8 @@ void processUART()
     while (COMM_SERIAL.available()) 
     {
         uint8_t b = COMM_SERIAL.read();
-        
+
+#if TEST_MODE        
         // 수신 바이트 실시간 표시
         if (rxState == RX_WAIT_STX && b == PROTO_STX)
         {
@@ -394,7 +395,7 @@ void processUART()
             }
             DBG_PRINTLN();
         }
-        
+#endif        
         switch (rxState)
         {
             case RX_WAIT_STX:
@@ -481,7 +482,7 @@ void processUART()
         }
         
         // 타임아웃 체크 (1초)
-        if (rxState != RX_WAIT_STX && millis() - rxStartTime > 1000) 
+        if (rxState != RX_WAIT_STX && millis() - rxStartTime > 3000) 
         {
             DBG_PRINTLN("[RX] TIMEOUT! Resetting state machine.");
             if (rxIndex > 0) 
@@ -591,6 +592,7 @@ void setup()
     //==========================================================================
     // 운영 모드 초기화
     //==========================================================================
+    Serial.setRxBufferSize(1024);  // USB Serial RX 버퍼 확장 (기본 256)    
     Serial.begin(115200);                          // USB → Agent 통신
     delay(100);
     Serial2.begin(115200, SERIAL_8N1, 16, 17);     // GPIO16/17 → 디버그
