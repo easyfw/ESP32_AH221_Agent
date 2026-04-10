@@ -108,6 +108,23 @@ volatile unsigned long packetCount = 0;
 volatile unsigned long ackSentCount = 0;
 volatile unsigned long errorCount = 0;
 
+//==============================================================================
+// STRING 패킷 저장 (ProgramCode, EdgeCodeLH, EdgeCodeRH)
+//==============================================================================
+#define MAX_STR_ITEMS  5
+#define MAX_STR_LEN    64
+
+struct StrItem {
+    uint16_t id;
+    uint8_t  quality;
+    char     value[MAX_STR_LEN];
+    bool     updated;
+};
+
+volatile int g_strItemCount = 0;
+StrItem g_strItems[MAX_STR_ITEMS];
+SemaphoreHandle_t strMutex = NULL;
+
 #if TEST_MODE
 unsigned long lastStatusTime = 0;
 #endif
@@ -267,6 +284,74 @@ void sendNakResponse(uint8_t reason)
 // 패킷 처리
 //==============================================================================
 
+//==============================================================================
+// STRING 패킷 처리
+//   Format: [STX][LEN_L][LEN_H][0xFE][CNT][ID_L][ID_H][Q][SLEN][chars...]...[CHK][ETX]
+//==============================================================================
+
+void processStringPacket(uint8_t* data, int len)
+{
+    int chkPos = len - 2;
+    
+    // data[3] = 0xFE (already checked by caller)
+    int strCount = data[4];
+    DBG_PRINTF("[STR_PARSE] String items: %d\n", strCount);
+    
+    int pos = 5;
+    for (int i = 0; i < strCount && pos < chkPos; i++)
+    {
+        if (pos + 3 >= chkPos) break;
+        
+        uint16_t id = data[pos] | (data[pos+1] << 8);
+        uint8_t quality = data[pos+2];
+        uint8_t sLen = data[pos+3];
+        pos += 4;
+        
+        if (sLen > MAX_STR_LEN - 1) sLen = MAX_STR_LEN - 1;
+        if (pos + sLen > chkPos) break;
+        
+        char strVal[MAX_STR_LEN];
+        memcpy(strVal, &data[pos], sLen);
+        strVal[sLen] = '\0';
+        pos += sLen;
+        
+        DBG_PRINTF("[STR_PARSE]   #%d: ID=%u, Q=0x%02X, Str=\"%s\"\n", 
+                   i, id, quality, strVal);
+        
+        // Store in global string items
+        #if !TEST_MODE
+        if (strMutex && xSemaphoreTake(strMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+        {
+            // Find existing or add new
+            int idx = -1;
+            for (int j = 0; j < g_strItemCount; j++)
+            {
+                if (g_strItems[j].id == id) { idx = j; break; }
+            }
+            if (idx < 0 && g_strItemCount < MAX_STR_ITEMS)
+            {
+                idx = g_strItemCount++;
+            }
+            if (idx >= 0)
+            {
+                g_strItems[idx].id = id;
+                g_strItems[idx].quality = quality;
+                strncpy(g_strItems[idx].value, strVal, MAX_STR_LEN - 1);
+                g_strItems[idx].value[MAX_STR_LEN - 1] = '\0';
+                g_strItems[idx].updated = true;
+            }
+            xSemaphoreGive(strMutex);
+        }
+        #endif
+    }
+    
+    DBG_PRINTLN("----------------------------------------");
+}
+
+//==============================================================================
+// 패킷 처리 (정수 + 문자열 분기)
+//==============================================================================
+
 void processPacket(uint8_t* data, int len)
 {
     if (len < 5) 
@@ -289,7 +374,7 @@ void processPacket(uint8_t* data, int len)
         DBG_PRINTF("[PARSE] Checksum FAIL! recv=0x%02X calc=0x%02X\n", 
                    data[chkPos], calcChk);
         errorCount++;
-        sendNakResponse(0x01);  //추가        
+        sendNakResponse(0x01);
         return;
     }
     
@@ -301,7 +386,14 @@ void processPacket(uint8_t* data, int len)
         return;
     }
     
-    // 데이터 파싱 + 출력
+    // ★ Type marker check: 0xFE = string packet
+    if (data[3] == 0xFE)
+    {
+        processStringPacket(data, len);
+        return;
+    }
+    
+    // --- Regular integer packet (existing logic) ---
     int itemCount = data[3];
     DBG_PRINTF("[PARSE] Items: %d\n", itemCount);
     
@@ -599,11 +691,20 @@ void setup()
     delay(100);
     
     queueMutex = xSemaphoreCreateMutex();
+    strMutex = xSemaphoreCreateMutex();
     
     for (int i = 0; i < MQTT_QUEUE_SIZE; i++) 
     {
         mqttQueue[i].valid = false;
     }
+    for (int i = 0; i < MAX_STR_ITEMS; i++)
+    {
+        g_strItems[i].id = 0;
+        g_strItems[i].quality = 0;
+        g_strItems[i].value[0] = '\0';
+        g_strItems[i].updated = false;
+    }
+    g_strItemCount = 0;
     
     delay(500);
     
@@ -1008,14 +1109,26 @@ void processMqttQueue()
         mqttQueueTail = (mqttQueueTail + 1) % MQTT_QUEUE_SIZE;
         xSemaphoreGive(queueMutex);
         
-        StaticJsonDocument<512> doc;
+        StaticJsonDocument<768> doc;
         doc["device"] = mqtt_client_id; doc["timestamp"] = item.timestamp; doc["packet_id"] = packetCount;
         for (int i = 0; i < item.itemCount; i++) 
         {
             doc["v_" + String(item.itemIds[i])] = item.itemValues[i];
             doc["q_" + String(item.itemIds[i])] = item.itemQualities[i];
         }
-        char buf[512]; serializeJson(doc, buf);
+        
+        // Add string values (ProgramCode, EdgeCodeLH, EdgeCodeRH)
+        if (strMutex && xSemaphoreTake(strMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+        {
+            for (int i = 0; i < g_strItemCount; i++)
+            {
+                doc["s_" + String(g_strItems[i].id)] = (const char*)g_strItems[i].value;
+                doc["q_" + String(g_strItems[i].id)] = g_strItems[i].quality;
+            }
+            xSemaphoreGive(strMutex);
+        }
+        
+        char buf[768]; serializeJson(doc, buf);
         if (mqttClient.publish(MQTT_TOPIC_DATA, buf)) mqttSentCount++; else mqttFailCount++;
     }
 }
